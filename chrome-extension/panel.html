@@ -100,6 +100,61 @@
       margin-bottom: 20px;
       flex-wrap: wrap;
     }
+
+    .filter-panel {
+      display: grid;
+      gap: 12px;
+      margin-bottom: 20px;
+      padding: 14px;
+      border-radius: 8px;
+      background: var(--stat-bg);
+      border: 1px solid var(--stat-border);
+    }
+
+    .filter-row {
+      display: grid;
+      grid-template-columns: 1.6fr 1fr 1fr auto;
+      gap: 10px;
+      align-items: end;
+    }
+
+    .filter-field {
+      display: grid;
+      gap: 6px;
+    }
+
+    .filter-field label {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--stat-label);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+
+    .filter-input,
+    .filter-select {
+      width: 100%;
+      box-sizing: border-box;
+      padding: 10px 12px;
+      border-radius: 6px;
+      border: 1px solid var(--stat-border);
+      background: var(--container-bg);
+      color: var(--text-color);
+      font: inherit;
+    }
+
+    .filter-summary {
+      font-size: 13px;
+      color: var(--stat-label);
+      line-height: 1.4;
+    }
+
+    .filter-actions {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      justify-content: flex-end;
+    }
     
     button {
       background: var(--btn-bg);
@@ -219,6 +274,45 @@
       <button id="copyWebSockets">🔌 Copy WebSocket Messages</button>
       <button id="copyApplicationData">💾 Copy Application Data</button>
     </div>
+
+    <div class="filter-panel">
+      <div class="filter-row">
+        <div class="filter-field">
+          <label for="searchFilter">Search</label>
+          <input id="searchFilter" class="filter-input" type="search" placeholder="Match URL, payload, status, headers, or console text" />
+        </div>
+        <div class="filter-field">
+          <label for="requestTypeFilter">Request Type</label>
+          <select id="requestTypeFilter" class="filter-select">
+            <option value="all">All</option>
+            <option value="document">Document</option>
+            <option value="stylesheet">Stylesheet</option>
+            <option value="script">Script</option>
+            <option value="image">Image</option>
+            <option value="media">Media</option>
+            <option value="font">Font</option>
+            <option value="xhr">XHR / Fetch</option>
+            <option value="websocket">WebSocket</option>
+            <option value="other">Other</option>
+          </select>
+        </div>
+        <div class="filter-field">
+          <label for="requestStatusFilter">Status</label>
+          <select id="requestStatusFilter" class="filter-select">
+            <option value="all">All</option>
+            <option value="2xx">2xx Success</option>
+            <option value="3xx">3xx Redirect</option>
+            <option value="4xx">4xx Client Error</option>
+            <option value="5xx">5xx Server Error</option>
+            <option value="pending">Pending / Unknown</option>
+          </select>
+        </div>
+        <div class="filter-actions">
+          <button id="clearFilters">Reset Filters</button>
+        </div>
+      </div>
+      <div id="filterSummary" class="filter-summary">Showing all captured data.</div>
+    </div>
     
     <!-- <div id="wsNotice" class="info" style="display: none; background: var(--ws-notice-bg); border-left-color: var(--ws-notice-border); margin-top: 10px;">
       ✅ <strong>WebSocket Data:</strong> Capturing connection details (URLs, headers, timing, status). Extension works without browser popups!
@@ -233,6 +327,12 @@
     <div class="button-group">
       <button id="copyEverything">⭐ Copy EVERYTHING</button>
       <button id="clearData">🗑️ Clear Data</button>
+    </div>
+
+    <div class="button-group">
+      <button id="exportJson">⬇️ Export JSON</button>
+      <button id="exportCsv">⬇️ Export CSV</button>
+      <button id="exportHar">⬇️ Export HAR</button>
     </div>
     
     <div id="status" class="status"></div>

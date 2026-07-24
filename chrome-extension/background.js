@@ -5,6 +5,30 @@ console.log('Network & WebSocket Copy Pro - Background Service Worker Loaded');
 
 const MAX_WS_EVENTS_PER_TAB = 5000;
 const MAX_CONSOLE_LOGS_PER_TAB = 10000;
+const MAX_CONSOLE_TEXT_LENGTH = 1000;
+const MAX_CONSOLE_SOURCE_URL_LENGTH = 500;
+
+function truncateText(value, maxLength) {
+  const text = String(value || '');
+  if (text.length <= maxLength) {
+    return text;
+  }
+  return `${text.slice(0, maxLength)}...`;
+}
+
+function compactConsoleEvent(eventData) {
+  if (!eventData || typeof eventData !== 'object') {
+    return eventData;
+  }
+
+  return {
+    ...eventData,
+    text: truncateText(eventData.text, MAX_CONSOLE_TEXT_LENGTH),
+    sourceUrl: truncateText(eventData.sourceUrl, MAX_CONSOLE_SOURCE_URL_LENGTH),
+    line: truncateText(eventData.line, MAX_CONSOLE_SOURCE_URL_LENGTH),
+    url: truncateText(eventData.url, MAX_CONSOLE_SOURCE_URL_LENGTH)
+  };
+}
 
 function extractOrigin(url) {
   try {
@@ -37,7 +61,7 @@ async function appendWebSocketEvent(tabId, pageOrigin, eventData) {
 
   const storage = await getStorage(['wsEventsByTab']);
   const wsEventsByTab = storage.wsEventsByTab || {};
-  const key = makeScopedTabKey(tabId, pageOrigin);
+  const key = String(tabId);
   const current = Array.isArray(wsEventsByTab[key]) ? wsEventsByTab[key] : [];
 
   current.push(eventData);
@@ -53,14 +77,13 @@ async function appendWebSocketEvent(tabId, pageOrigin, eventData) {
 async function appendConsoleLogEvent(tabId, eventData) {
   if (!tabId || !eventData) return;
 
-  const pageOrigin = eventData.pageOrigin || '';
-
   const storage = await getStorage(['consoleLogsByTab']);
   const consoleLogsByTab = storage.consoleLogsByTab || {};
-  const key = makeScopedTabKey(tabId, pageOrigin);
+  const key = String(tabId);
   const current = Array.isArray(consoleLogsByTab[key]) ? consoleLogsByTab[key] : [];
+  const compactedEvent = compactConsoleEvent(eventData);
 
-  current.push(eventData);
+  current.push(compactedEvent);
   if (current.length > MAX_CONSOLE_LOGS_PER_TAB) {
     consoleLogsByTab[key] = current.slice(-Math.floor(MAX_CONSOLE_LOGS_PER_TAB * 0.8));
   } else {
@@ -143,14 +166,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     getStorage(['wsEventsByTab'])
       .then((storage) => {
         const wsEventsByTab = storage.wsEventsByTab || {};
-        const scopedKey = makeScopedTabKey(tabId, pageOrigin);
-        const scopedEvents = Array.isArray(wsEventsByTab[scopedKey])
-          ? wsEventsByTab[scopedKey]
-          : [];
-        const legacyEvents = Array.isArray(wsEventsByTab[String(tabId)])
+        const allEvents = Array.isArray(wsEventsByTab[String(tabId)])
           ? wsEventsByTab[String(tabId)]
           : [];
-        const events = pageOrigin ? scopedEvents : legacyEvents;
+        // Filter by origin if pageOrigin is specified, but fallback to all tab events if empty/unresolved.
+        const events = pageOrigin
+          ? allEvents.filter(e => e.pageOrigin === pageOrigin)
+          : allEvents;
         sendResponse({ success: true, events });
       })
       .catch((error) => sendResponse({ success: false, error: error.message, events: [] }));
@@ -164,14 +186,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     getStorage(['consoleLogsByTab'])
       .then((storage) => {
         const consoleLogsByTab = storage.consoleLogsByTab || {};
-        const scopedKey = makeScopedTabKey(tabId, pageOrigin);
-        const scopedEvents = Array.isArray(consoleLogsByTab[scopedKey])
-          ? consoleLogsByTab[scopedKey]
-          : [];
-        const legacyEvents = Array.isArray(consoleLogsByTab[String(tabId)])
+        const allEvents = Array.isArray(consoleLogsByTab[String(tabId)])
           ? consoleLogsByTab[String(tabId)]
           : [];
-        const events = pageOrigin ? scopedEvents : legacyEvents;
+        const events = pageOrigin
+          ? allEvents.filter(e => e.pageOrigin === pageOrigin)
+          : allEvents;
         sendResponse({ success: true, events });
       })
       .catch((error) => sendResponse({ success: false, error: error.message, events: [] }));
@@ -181,16 +201,24 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   if (message.type === 'clearWsEvents') {
     const tabId = message.tabId;
-    const pageOrigin = message.pageOrigin || '';
     getStorage(['wsEventsByTab', 'consoleLogsByTab'])
       .then(async (storage) => {
         const wsEventsByTab = storage.wsEventsByTab || {};
         const consoleLogsByTab = storage.consoleLogsByTab || {};
-        delete wsEventsByTab[makeScopedTabKey(tabId, pageOrigin)];
-        delete consoleLogsByTab[makeScopedTabKey(tabId, pageOrigin)];
-        // Backward compatibility: clear old unscoped key as well.
+        
+        // Remove both the tab-scoped and any remaining origin-scoped keys
         delete wsEventsByTab[String(tabId)];
         delete consoleLogsByTab[String(tabId)];
+        
+        // Clean up any legacy keys for this tab (e.g., 123::https://origin)
+        const tabPrefix = `${String(tabId)}::`;
+        Object.keys(wsEventsByTab).forEach(k => {
+          if (k.startsWith(tabPrefix)) delete wsEventsByTab[k];
+        });
+        Object.keys(consoleLogsByTab).forEach(k => {
+          if (k.startsWith(tabPrefix)) delete consoleLogsByTab[k];
+        });
+        
         await setStorage({ wsEventsByTab, consoleLogsByTab });
         sendResponse({ success: true });
       })

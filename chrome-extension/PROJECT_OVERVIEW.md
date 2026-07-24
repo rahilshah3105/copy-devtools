@@ -280,9 +280,6 @@ node package-extension.js
 ## 🎯 Future Enhancement Ideas
 
 ### Potential Features (Not Implemented)
-- [ ] Filter requests by type/status
-- [ ] Search functionality
-- [ ] Export to JSON/CSV/HAR formats
 - [ ] Dark mode support
 - [ ] Keyboard shortcuts
 - [ ] Request comparison

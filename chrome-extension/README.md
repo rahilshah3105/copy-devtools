@@ -151,9 +151,9 @@ Enhancement ideas implemented:
 - ✅ Combined "Export Everything" feature
 
 Future possibilities:
+- Request filtering/search
 - IndexedDB export
 - Service Worker logs
-- Network HAR format
 - Performance metrics
 
 ## 📄 License

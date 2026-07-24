@@ -70,6 +70,11 @@ let inspectedPageOrigin = '';
     const MAX_REQUESTS = 10000;
     const MAX_WS_MESSAGES = 5000;
     const MAX_CONSOLE_LOGS = 10000;
+    const captureFilters = {
+        searchTerm: '',
+        requestType: 'all',
+        requestStatus: 'all'
+    };
 
 const ERROR_LIKE_LOG_PATTERNS = [
     /failed to fetch/i,
@@ -169,6 +174,8 @@ if (chrome.devtools && chrome.devtools.network && chrome.devtools.network.onNavi
         loadQueuedConsoleEvents();
     });
 }
+
+
 
     // Capture console logs from DevTools (if available, mostly deprecated)
     if (chrome.devtools && chrome.devtools.console && chrome.devtools.console.onMessageAdded) {
@@ -290,6 +297,312 @@ if (chrome.devtools && chrome.devtools.network && chrome.devtools.network.onNavi
         );
     }
 
+    function normalizeText(value) {
+        return String(value || '').toLowerCase();
+    }
+
+    function getRequestType(entry) {
+        if (!entry) return 'other';
+
+        const url = entry.request?.url || entry.url || '';
+        const resourceType = normalizeText(entry._resourceType || entry.type || '');
+
+        if (isLikelyWebSocketRequest(entry)) return 'websocket';
+        if (resourceType.includes('document')) return 'document';
+        if (resourceType.includes('stylesheet') || url.endsWith('.css')) return 'stylesheet';
+        if (resourceType.includes('script') || url.endsWith('.js') || url.endsWith('.mjs')) return 'script';
+        if (resourceType.includes('image') || /\.(png|jpe?g|gif|webp|svg|ico)(\?|$)/i.test(url)) return 'image';
+        if (resourceType.includes('media') || /\.(mp4|webm|mp3|wav|ogg)(\?|$)/i.test(url)) return 'media';
+        if (resourceType.includes('font') || /\.(woff2?|ttf|otf|eot)(\?|$)/i.test(url)) return 'font';
+        if (resourceType.includes('xhr') || resourceType.includes('fetch') || resourceType.includes('api')) return 'xhr';
+
+        return 'other';
+    }
+
+    function getRequestStatusBucket(entry) {
+        const status = Number(entry?.response?.status);
+        if (!Number.isFinite(status)) return 'pending';
+        if (status >= 200 && status < 300) return '2xx';
+        if (status >= 300 && status < 400) return '3xx';
+        if (status >= 400 && status < 500) return '4xx';
+        if (status >= 500) return '5xx';
+        return 'pending';
+    }
+
+    function matchesSearchTerm(value, term) {
+        if (!term) return true;
+        return normalizeText(value).includes(term);
+    }
+
+    function requestMatchesFilters(entry) {
+        if (!entry) return false;
+
+        const searchTerm = normalizeText(captureFilters.searchTerm.trim());
+        const requestType = captureFilters.requestType;
+        const requestStatus = captureFilters.requestStatus;
+
+        if (requestType !== 'all' && getRequestType(entry) !== requestType) {
+            return false;
+        }
+
+        if (requestStatus !== 'all' && getRequestStatusBucket(entry) !== requestStatus) {
+            return false;
+        }
+
+        if (!searchTerm) return true;
+
+        const requestHeaders = Array.isArray(entry.request?.headers)
+            ? entry.request.headers.map((header) => `${header?.name || ''}: ${header?.value || ''}`).join('\n')
+            : '';
+        const responseHeaders = Array.isArray(entry.response?.headers)
+            ? entry.response.headers.map((header) => `${header?.name || ''}: ${header?.value || ''}`).join('\n')
+            : '';
+        const postData = entry.request?.postData?.text || '';
+
+        return [
+            entry.request?.url,
+            entry.request?.method,
+            entry.response?.status,
+            entry.response?.statusText,
+            entry._resourceType,
+            requestHeaders,
+            responseHeaders,
+            postData
+        ].some((field) => matchesSearchTerm(field, searchTerm));
+    }
+
+    function consoleLogMatchesFilters(logEntry) {
+        const searchTerm = normalizeText(captureFilters.searchTerm.trim());
+        if (!searchTerm) return true;
+
+        return [
+            logEntry?.text,
+            logEntry?.source,
+            logEntry?.url,
+            logEntry?.line,
+            logEntry?.level
+        ].some((field) => matchesSearchTerm(field, searchTerm));
+    }
+
+    function websocketMatchesFilters(entry) {
+        const searchTerm = normalizeText(captureFilters.searchTerm.trim());
+        if (!searchTerm) return true;
+
+        return [
+            entry?.url,
+            entry?.payload,
+            entry?.protocol,
+            entry?.extensions,
+            entry?.direction,
+            entry?.eventType,
+            entry?.reason,
+            entry?.code
+        ].some((field) => matchesSearchTerm(field, searchTerm));
+    }
+
+    function getFilteredNetworkRequests() {
+        return networkRequests.filter(requestMatchesFilters);
+    }
+
+    function getFilteredWebSocketMessages() {
+        return webSocketMessages.filter(websocketMatchesFilters);
+    }
+
+    function getFilteredConsoleLogs() {
+        return consoleLogs.filter(consoleLogMatchesFilters);
+    }
+
+    function updateFilterSummary() {
+        const summaryEl = document.getElementById('filterSummary');
+        if (!summaryEl) return;
+
+        const parts = [];
+        if (captureFilters.searchTerm) parts.push(`search: "${captureFilters.searchTerm}"`);
+        if (captureFilters.requestType !== 'all') parts.push(`type: ${captureFilters.requestType}`);
+        if (captureFilters.requestStatus !== 'all') parts.push(`status: ${captureFilters.requestStatus}`);
+
+        summaryEl.textContent = parts.length > 0
+            ? `Showing filtered data (${parts.join(', ')}).`
+            : 'Showing all captured data.';
+    }
+
+    function applyFiltersFromUI() {
+        const searchInput = document.getElementById('searchFilter');
+        const requestTypeSelect = document.getElementById('requestTypeFilter');
+        const requestStatusSelect = document.getElementById('requestStatusFilter');
+
+        captureFilters.searchTerm = searchInput ? searchInput.value.trim() : '';
+        captureFilters.requestType = requestTypeSelect ? requestTypeSelect.value : 'all';
+        captureFilters.requestStatus = requestStatusSelect ? requestStatusSelect.value : 'all';
+
+        updateFilterSummary();
+        updateStats();
+    }
+
+    function buildExportSnapshot() {
+        return {
+            timestamp: new Date().toISOString(),
+            url: inspectedPageUrl || window.location.href,
+            origin: inspectedPageOrigin || extractOrigin(inspectedPageUrl || window.location.href),
+            filters: { ...captureFilters },
+            counts: {
+                networkRequests: getFilteredNetworkRequests().length,
+                webSocketMessages: getFilteredWebSocketMessages().length,
+                consoleLogs: getFilteredConsoleLogs().length
+            },
+            networkRequests: getFilteredNetworkRequests(),
+            webSocketMessages: getFilteredWebSocketMessages(),
+            consoleLogs: getFilteredConsoleLogs()
+        };
+    }
+
+    function triggerDownload(filename, content, mimeType = 'application/octet-stream') {
+        const blob = new Blob([content], { type: `${mimeType};charset=utf-8` });
+        const url = URL.createObjectURL(blob);
+        const anchor = document.createElement('a');
+        anchor.href = url;
+        anchor.download = filename;
+        anchor.style.display = 'none';
+        document.body.appendChild(anchor);
+        anchor.click();
+        document.body.removeChild(anchor);
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+
+    function escapeCsvValue(value) {
+        const text = String(value ?? '');
+        return `"${text.replace(/"/g, '""')}"`;
+    }
+
+    function exportNetworkRequestsToCsv(requests) {
+        const rows = [
+            ['Captured At', 'Method', 'URL', 'Status', 'Status Text', 'Type', 'Load Time (ms)', 'Request Headers', 'Response Headers', 'Request Body'].map(escapeCsvValue).join(',')
+        ];
+
+        requests.forEach((request) => {
+            const requestHeaders = Array.isArray(request?.request?.headers)
+                ? request.request.headers.map((header) => `${header?.name || ''}: ${header?.value || ''}`).join(' | ')
+                : '';
+            const responseHeaders = Array.isArray(request?.response?.headers)
+                ? request.response.headers.map((header) => `${header?.name || ''}: ${header?.value || ''}`).join(' | ')
+                : '';
+
+            rows.push([
+                request?.startedDateTime || request?.timestamp || '',
+                request?.request?.method || 'unknown',
+                request?.request?.url || request?.url || 'unknown',
+                request?.response?.status ?? '',
+                request?.response?.statusText || '',
+                request?._resourceType || request?.type || 'unknown',
+                typeof request?.time === 'number' ? request.time.toFixed(2) : '',
+                requestHeaders,
+                responseHeaders,
+                request?.request?.postData?.text || ''
+            ].map(escapeCsvValue).join(','));
+        });
+
+        return rows.join('\n');
+    }
+
+    function getHeadersArray(headers) {
+        if (!Array.isArray(headers)) return [];
+        return headers
+            .filter((header) => header && header.name)
+            .map((header) => ({
+                name: String(header.name),
+                value: String(header.value ?? '')
+            }));
+    }
+
+    function exportNetworkRequestsToHar(requests) {
+        const entries = requests.map((request) => {
+            const startedDateTime = request?.startedDateTime || request?.timestamp || new Date().toISOString();
+            const requestHeaders = getHeadersArray(request?.request?.headers);
+            const responseHeaders = getHeadersArray(request?.response?.headers);
+            const requestBodyText = request?.request?.postData?.text || '';
+            const responseBodySize = request?.response?.content?.size ?? (request?.response?.content?.text ? String(request.response.content.text).length : -1);
+
+            return {
+                startedDateTime,
+                time: typeof request?.time === 'number' ? request.time : 0,
+                request: {
+                    method: request?.request?.method || 'GET',
+                    url: request?.request?.url || request?.url || '',
+                    httpVersion: request?.request?.httpVersion || 'HTTP/1.1',
+                    cookies: getHeadersArray(request?.request?.cookies),
+                    headers: requestHeaders,
+                    queryString: [],
+                    headersSize: -1,
+                    bodySize: requestBodyText ? requestBodyText.length : 0,
+                    postData: requestBodyText
+                        ? {
+                            mimeType: getHeaderValue(requestHeaders, 'content-type') || 'application/octet-stream',
+                            text: requestBodyText
+                        }
+                        : undefined
+                },
+                response: {
+                    status: request?.response?.status || 0,
+                    statusText: request?.response?.statusText || '',
+                    httpVersion: request?.response?.httpVersion || 'HTTP/1.1',
+                    cookies: getHeadersArray(request?.response?.cookies),
+                    headers: responseHeaders,
+                    content: {
+                        size: responseBodySize,
+                        mimeType: request?.response?.content?.mimeType || '',
+                        text: request?.response?.content?.text || undefined
+                    },
+                    redirectURL: request?.response?.redirectURL || '',
+                    headersSize: -1,
+                    bodySize: responseBodySize
+                },
+                cache: {},
+                timings: request?.timings || {},
+                pageref: 'page_1',
+                _resourceType: request?._resourceType || request?.type || 'unknown',
+                serverIPAddress: request?.serverIPAddress || '',
+                connection: request?.connection || ''
+            };
+        });
+
+        return {
+            log: {
+                version: '1.2',
+                creator: {
+                    name: 'DevTools Data Exporter Pro',
+                    version: '2.0.0'
+                },
+                pages: [{
+                    startedDateTime: new Date().toISOString(),
+                    id: 'page_1',
+                    title: inspectedPageUrl || window.location.href,
+                    pageTimings: {}
+                }],
+                entries
+            }
+        };
+    }
+
+    function exportCurrentDataAsJson() {
+        const snapshot = buildExportSnapshot();
+        triggerDownload(`devtools-export-${Date.now()}.json`, JSON.stringify(snapshot, null, 2), 'application/json');
+        showStatus(`✅ JSON export downloaded (${snapshot.counts.networkRequests} network, ${snapshot.counts.webSocketMessages} websocket, ${snapshot.counts.consoleLogs} console entries)`, 'success');
+    }
+
+    function exportCurrentDataAsCsv() {
+        const filteredNetworkRequests = getFilteredNetworkRequests();
+        const csv = exportNetworkRequestsToCsv(filteredNetworkRequests);
+        triggerDownload(`devtools-network-export-${Date.now()}.csv`, csv, 'text/csv');
+        showStatus(`✅ CSV export downloaded (${filteredNetworkRequests.length} network requests)`, 'success');
+    }
+
+    function exportCurrentDataAsHar() {
+        const filteredNetworkRequests = getFilteredNetworkRequests();
+        const har = exportNetworkRequestsToHar(filteredNetworkRequests);
+        triggerDownload(`devtools-network-export-${Date.now()}.har`, JSON.stringify(har, null, 2), 'application/har+json');
+        showStatus(`✅ HAR export downloaded (${filteredNetworkRequests.length} network requests)`, 'success');
+    }
+
     function pushWebSocketEntry(entry) {
         if (webSocketMessages.length >= MAX_WS_MESSAGES) {
             webSocketMessages = webSocketMessages.slice(-Math.floor(MAX_WS_MESSAGES * 0.8));
@@ -315,9 +628,6 @@ if (chrome.devtools && chrome.devtools.network && chrome.devtools.network.onNavi
                 let wsCount = 0;
                 harLog.entries.forEach((entry) => {
                     const entryUrl = entry.request?.url || '';
-                    if (!isCurrentScopeUrl(entryUrl)) {
-                        return;
-                    }
 
                     // Check if it's a WebSocket connection
                     const isWebSocket = isLikelyWebSocketRequest(entry);
@@ -366,16 +676,15 @@ if (chrome.devtools && chrome.devtools.network && chrome.devtools.network.onNavi
     chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         try {
             if (message && message.type === 'networkRequest' && message.data) {
+                if (message.tabId && tabId && message.tabId !== tabId) {
+                    return;
+                }
                 console.log('📥 Network request received:', message.data.request?.url);
                 processNetworkRequest(message.data);
                 return;
             }
-
             if (message && message.type === 'websocketEvent' && message.data) {
                 if (message.tabId && tabId && message.tabId !== tabId) {
-                    return;
-                }
-                if (message.data.pageOrigin && inspectedPageOrigin && message.data.pageOrigin !== inspectedPageOrigin) {
                     return;
                 }
                 processWebSocketEvent(message.data);
@@ -384,9 +693,6 @@ if (chrome.devtools && chrome.devtools.network && chrome.devtools.network.onNavi
 
             if (message && message.type === 'consoleLogEvent' && message.data) {
                 if (message.tabId && tabId && message.tabId !== tabId) {
-                    return;
-                }
-                if (message.data.pageOrigin && inspectedPageOrigin && message.data.pageOrigin !== inspectedPageOrigin) {
                     return;
                 }
                 // Suppress any site warn/error that slipped through the hook
@@ -579,18 +885,22 @@ if (chrome.devtools && chrome.devtools.network && chrome.devtools.network.onNavi
             const dataSizeEl = document.getElementById('dataSize');
             const wsNotice = document.getElementById('wsNotice');
 
-            if (networkCountEl) networkCountEl.textContent = networkRequests.length;
-            if (wsCountEl) wsCountEl.textContent = webSocketMessages.length;
-            if (consoleCountEl) consoleCountEl.textContent = consoleLogs.length;
+            const filteredNetworkRequests = getFilteredNetworkRequests();
+            const filteredWebSocketMessages = getFilteredWebSocketMessages();
+            const filteredConsoleLogs = getFilteredConsoleLogs();
+
+            if (networkCountEl) networkCountEl.textContent = filteredNetworkRequests.length;
+            if (wsCountEl) wsCountEl.textContent = filteredWebSocketMessages.length;
+            if (consoleCountEl) consoleCountEl.textContent = filteredConsoleLogs.length;
 
             // Show WebSocket notice when WebSocket data is detected
-            if (wsNotice && webSocketMessages.length > 0) {
+            if (wsNotice && filteredWebSocketMessages.length > 0) {
                 wsNotice.style.display = 'block';
             }
 
             // Calculate total data size
             let totalSize = 0;
-            networkRequests.forEach(req => {
+            filteredNetworkRequests.forEach(req => {
                 if (req && req.response && req.response.content) {
                     totalSize += req.response.content.size || 0;
                 }
@@ -607,18 +917,19 @@ if (chrome.devtools && chrome.devtools.network && chrome.devtools.network.onNavi
 
     // Copy all network requests to clipboard
     document.getElementById('copyAllNetwork').addEventListener('click', async () => {
-        if (networkRequests.length === 0) {
+        const filteredNetworkRequests = getFilteredNetworkRequests();
+        if (filteredNetworkRequests.length === 0) {
             showStatus('No network requests captured yet. Reload the page with DevTools Network tab open.', 'error');
             return;
         }
 
         try {
             // Format network data for copying
-            const formattedData = await formatNetworkRequests(networkRequests);
+            const formattedData = await formatNetworkRequests(filteredNetworkRequests);
 
             // Copy to clipboard
             await copyToClipboard(formattedData);
-            showStatus(`✅ Successfully copied ${networkRequests.length} network requests to clipboard!`, 'success');
+            showStatus(`✅ Successfully copied ${filteredNetworkRequests.length} network requests to clipboard!`, 'success');
         } catch (error) {
             console.error('Copy error:', error);
             const errorMsg = sanitizeText(error.message || String(error));
@@ -628,15 +939,16 @@ if (chrome.devtools && chrome.devtools.network && chrome.devtools.network.onNavi
 
     // Copy WebSocket messages to clipboard
     document.getElementById('copyWebSockets').addEventListener('click', async () => {
-        if (webSocketMessages.length === 0) {
+        const filteredWebSocketMessages = getFilteredWebSocketMessages();
+        if (filteredWebSocketMessages.length === 0) {
             showStatus('No WebSocket messages captured yet. Make sure WebSocket connections are active.', 'error');
             return;
         }
 
         try {
-            const formattedData = formatWebSocketMessages(webSocketMessages);
+            const formattedData = formatWebSocketMessages(filteredWebSocketMessages);
             await copyToClipboard(formattedData);
-            showStatus(`✅ Successfully copied ${webSocketMessages.length} WebSocket connections to clipboard!`, 'success');
+            showStatus(`✅ Successfully copied ${filteredWebSocketMessages.length} WebSocket connections to clipboard!`, 'success');
         } catch (error) {
             console.error('Copy error:', error);
             const errorMsg = sanitizeText(error.message || String(error));
@@ -716,15 +1028,16 @@ if (chrome.devtools && chrome.devtools.network && chrome.devtools.network.onNavi
 
     // Copy Console Logs
     document.getElementById('copyConsoleLogs').addEventListener('click', async () => {
-        if (consoleLogs.length === 0) {
+        const filteredConsoleLogs = getFilteredConsoleLogs();
+        if (filteredConsoleLogs.length === 0) {
             showStatus('No console logs captured. Open Console tab and interact with the page.', 'error');
             return;
         }
 
         try {
-            const formattedData = formatConsoleLogs(consoleLogs);
+            const formattedData = formatConsoleLogs(filteredConsoleLogs);
             await copyToClipboard(formattedData);
-            showStatus(`✅ Copied ${consoleLogs.length} console logs to clipboard!`, 'success');
+            showStatus(`✅ Copied ${filteredConsoleLogs.length} console logs to clipboard!`, 'success');
         } catch (error) {
             console.error('Console logs error:', error);
             showStatus(`❌ Error: ${sanitizeText(error.message || String(error))}`, 'error');
@@ -763,18 +1076,22 @@ if (chrome.devtools && chrome.devtools.network && chrome.devtools.network.onNavi
             };
 
             // Network requests
-            if (networkRequests.length > 0) {
-                allData.sections.networkRequests = await formatNetworkRequests(networkRequests);
+            const filteredNetworkRequests = getFilteredNetworkRequests();
+            const filteredWebSocketMessages = getFilteredWebSocketMessages();
+            const filteredConsoleLogs = getFilteredConsoleLogs();
+
+            if (filteredNetworkRequests.length > 0) {
+                allData.sections.networkRequests = await formatNetworkRequests(filteredNetworkRequests);
             }
 
             // WebSocket messages
-            if (webSocketMessages.length > 0) {
-                allData.sections.webSocketMessages = formatWebSocketMessages(webSocketMessages);
+            if (filteredWebSocketMessages.length > 0) {
+                allData.sections.webSocketMessages = formatWebSocketMessages(filteredWebSocketMessages);
             }
 
             // Console logs
-            if (consoleLogs.length > 0) {
-                allData.sections.consoleLogs = formatConsoleLogs(consoleLogs);
+            if (filteredConsoleLogs.length > 0) {
+                allData.sections.consoleLogs = formatConsoleLogs(filteredConsoleLogs);
             }
 
             // Application data
@@ -809,10 +1126,29 @@ if (chrome.devtools && chrome.devtools.network && chrome.devtools.network.onNavi
     });
 
     // Format network requests for clipboard
+    // Format network requests for clipboard
     async function formatNetworkRequests(requests) {
+        const friendlyResourceType = (type) => {
+            if (!type) return 'Unknown';
+            const lower = String(type).toLowerCase();
+            switch (lower) {
+                case 'document': return 'Page Document (HTML)';
+                case 'stylesheet': return 'Style Sheet (CSS)';
+                case 'image': return 'Image File';
+                case 'media': return 'Media File (Audio/Video)';
+                case 'font': return 'Font File';
+                case 'script': return 'JavaScript File';
+                case 'xhr': return 'API Request (XHR)';
+                case 'fetch': return 'API Request (Fetch)';
+                case 'websocket': return 'WebSocket Connection';
+                case 'ping': return 'Ping/Heartbeat';
+                default: return type.toUpperCase();
+            }
+        };
+
         try {
             let output = '='.repeat(80) + '\n';
-            output += 'NETWORK REQUESTS EXPORT\n';
+            output += '🚀 EXPORTED NETWORK REQUESTS LOG 🚀\n';
             output += `Captured at: ${new Date().toISOString()}\n`;
             output += `Total requests: ${requests.length}\n`;
             output += '='.repeat(80) + '\n\n';
@@ -822,39 +1158,46 @@ if (chrome.devtools && chrome.devtools.network && chrome.devtools.network.onNavi
                     const req = requests[i];
                     if (!req) continue;
 
-                    output += `Request #${i + 1}\n`;
-                    output += '-'.repeat(80) + '\n';
-                    output += `URL: ${req.request?.url || 'unknown'}\n`;
-                    output += `Method: ${req.request?.method || 'unknown'}\n`;
-                    output += `Status: ${req.response?.status || 'unknown'} ${req.response?.statusText || ''}\n`;
-                    output += `Type: ${req._resourceType || 'unknown'}\n`;
-                    output += `Time: ${req.time || 0}ms\n`;
+                    const url = req.request?.url || 'unknown';
+                    const method = req.request?.method || 'unknown';
+                    const status = req.response?.status || 'unknown';
+                    const statusText = req.response?.statusText || '';
+                    const resourceType = req._resourceType || 'unknown';
+                    const timeMs = typeof req.time === 'number' ? req.time.toFixed(2) : '0';
+                    const friendlyType = friendlyResourceType(resourceType);
+
+                    output += `Request #${i + 1}: ${method} ${url}\n`;
+                    output += `-`.repeat(80) + `\n`;
+                    output += `• Status: ${status} ${statusText}\n`;
+                    output += `• Type: ${friendlyType}\n`;
+                    output += `• Load Time: ${timeMs} ms\n\n`;
 
                     // Request headers
                     if (req.request?.headers && Array.isArray(req.request.headers)) {
-                        output += '\nRequest Headers:\n';
+                        output += `[Request Headers (Sent by Browser)]\n`;
                         req.request.headers.forEach(header => {
                             if (header && header.name && header.value) {
                                 output += `  ${header.name}: ${header.value}\n`;
                             }
                         });
+                        output += `\n`;
+                    }
+
+                    // Request body
+                    if (req.request?.postData) {
+                        output += `[Request Body (Data Sent to Server)]\n`;
+                        output += `  ${req.request.postData.text || '(binary data)'}\n\n`;
                     }
 
                     // Response headers
                     if (req.response?.headers && Array.isArray(req.response.headers)) {
-                        output += '\nResponse Headers:\n';
+                        output += `[Response Headers (Received from Server)]\n`;
                         req.response.headers.forEach(header => {
                             if (header && header.name && header.value) {
                                 output += `  ${header.name}: ${header.value}\n`;
                             }
                         });
-                    }
-
-                    // Request body
-                    if (req.request?.postData) {
-                        output += '\nRequest Body:\n';
-                        output += req.request.postData.text || '(binary data)';
-                        output += '\n';
+                        output += `\n`;
                     }
 
                     // Response body
@@ -869,23 +1212,27 @@ if (chrome.devtools && chrome.devtools.network && chrome.devtools.network.onNavi
                             });
 
                             if (content && content.content) {
-                                output += '\nResponse Body:\n';
+                                const sizeKB = (content.content.length / 1024).toFixed(2);
+                                output += `[Response Content (Size: ${sizeKB} KB)]\n`;
                                 if (content.encoding === 'base64') {
-                                    output += '(base64 encoded - binary data)\n';
+                                    output += `  (base64 encoded - binary data)\n`;
                                 } else {
                                     // Truncate very long responses
                                     const body = content.content.length > 10000
-                                        ? content.content.substring(0, 10000) + '\n... (truncated)'
+                                        ? content.content.substring(0, 10000) + '\n  ... (truncated)'
                                         : content.content;
-                                    output += body + '\n';
+                                    // Indent body
+                                    const indentedBody = body.split('\n').map(line => `  ${line}`).join('\n');
+                                    output += indentedBody + '\n';
                                 }
+                                output += `\n`;
                             }
                         }
                     } catch (e) {
-                        output += '\nResponse Body: (could not retrieve)\n';
+                        // Skip response body log if not available
                     }
 
-                    output += '\n' + '='.repeat(80) + '\n\n';
+                    output += '='.repeat(80) + '\n\n';
                 } catch (reqError) {
                     console.error(`Error formatting request ${i + 1}:`, reqError);
                     output += `\nError formatting this request: ${reqError.message}\n\n`;
@@ -1044,6 +1391,41 @@ if (chrome.devtools && chrome.devtools.network && chrome.devtools.network.onNavi
             console.error('Error showing status:', error);
         }
     }
+
+    const searchFilterEl = document.getElementById('searchFilter');
+    const requestTypeFilterEl = document.getElementById('requestTypeFilter');
+    const requestStatusFilterEl = document.getElementById('requestStatusFilter');
+    const clearFiltersBtn = document.getElementById('clearFilters');
+
+    [searchFilterEl, requestTypeFilterEl, requestStatusFilterEl].forEach((element) => {
+        if (!element) return;
+        element.addEventListener('input', applyFiltersFromUI);
+        element.addEventListener('change', applyFiltersFromUI);
+    });
+
+    if (clearFiltersBtn) {
+        clearFiltersBtn.addEventListener('click', () => {
+            if (searchFilterEl) searchFilterEl.value = '';
+            if (requestTypeFilterEl) requestTypeFilterEl.value = 'all';
+            if (requestStatusFilterEl) requestStatusFilterEl.value = 'all';
+            applyFiltersFromUI();
+            showStatus('Filters reset', 'success');
+        });
+    }
+
+    document.getElementById('exportJson')?.addEventListener('click', () => {
+        exportCurrentDataAsJson();
+    });
+
+    document.getElementById('exportCsv')?.addEventListener('click', () => {
+        exportCurrentDataAsCsv();
+    });
+
+    document.getElementById('exportHar')?.addEventListener('click', () => {
+        exportCurrentDataAsHar();
+    });
+
+    updateFilterSummary();
 
     // Format Application Data (localStorage, sessionStorage, cookies)
     function formatApplicationData(data) {

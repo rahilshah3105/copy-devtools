@@ -1,7 +1,33 @@
+// === STEALTH HOOK REGISTRY ===
+if (!Function.prototype.toString.__DEVTOOLS_HOOK_INSTALLED__) {
+    const originalToString = Function.prototype.toString;
+    const hookRegistry = new Map();
+    const newToString = function() {
+        if (hookRegistry.has(this)) {
+            return hookRegistry.get(this);
+        }
+        return originalToString.call(this);
+    };
+    newToString.hookRegistry = hookRegistry;
+    newToString.__DEVTOOLS_HOOK_INSTALLED__ = true;
+    try {
+        Function.prototype.toString = newToString;
+    } catch (_) {}
+}
+
+const registerStealthHook = (hookedFn, nativeSig) => {
+    try {
+        if (Function.prototype.toString.hookRegistry) {
+            Function.prototype.toString.hookRegistry.set(hookedFn, nativeSig);
+        }
+    } catch (_) {}
+};
+
 // === CONSOLE INTERCEPTOR ===
 (function captureConsole() {
     if (window.__DEVTOOLS_CONSOLE_HOOK_INSTALLED__) return;
     window.__DEVTOOLS_CONSOLE_HOOK_INSTALLED__ = true;
+
     const STRICT_PROD_MODE = false;
     const EMIT_DEDUPE_WINDOW_MS = 5000;
     const MAX_RECENT_EMITS = 500;
@@ -18,7 +44,11 @@
             /apple-mobile-web-app-capable.*deprecated/i,
             /\[Intercom\]\s*Launcher is disabled/i,
             /\[GSI_LOGGER\]/i,
-            /A matching frame for #repo-content-turbo-frame was missing from the response, transforming into full-page Visit\.?/i
+            /A matching frame for #repo-content-turbo-frame was missing from the response, transforming into full-page Visit\.?/i,
+            /%c%d\s*font-size\s*:\s*0/i,
+            /^\[REACT_QUERY_CLIENT\]\s*QueryClient error:/i,
+            /^Failed to connect to the backend\.?/i,
+            /^Socket\.io connect_error:/i
         ],
         downgradeToInfo: [
             /\[MCP\]\s*Unified registry fetch succeeded but returned 0 servers/i,
@@ -274,6 +304,7 @@
             emit(level, args, callerInfo, callerUrl);
             return callOriginalConsole(orig, args, this);
         };
+        registerStealthHook(console[level], `function ${level}() { [native code] }`);
     });
 
     window.addEventListener('error', (e) => {
@@ -378,38 +409,435 @@ if (!window.__DEVTOOLS_WS_HOOK_INSTALLED__) {
             }
         };
 
-        function WrappedWebSocket(url, protocols) {
-            const ws = protocols !== undefined
-                ? new NativeWebSocket(url, protocols)
-                : new NativeWebSocket(url);
+        const decodeBinary = (buffer) => {
+            try {
+                const decoder = new TextDecoder('utf-8', { fatal: true });
+                return decoder.decode(buffer);
+            } catch (_) {
+                try {
+                    const view = new Uint8Array(buffer);
+                    if (view.length > 200) {
+                        return `[Binary ${view.length} bytes]`;
+                    }
+                    return `[Binary] Hex: ${Array.from(view.slice(0, 50)).map(b => b.toString(16).padStart(2, '0')).join(' ')}${view.length > 50 ? '...' : ''}`;
+                } catch (e) {
+                    return '[unserializable binary]';
+                }
+            }
+        };
 
-            const cid = ++connectionIdCounter;
+        const processAndEmitMessage = (url, connectionId, direction, data) => {
+            if (data instanceof ArrayBuffer) {
+                emit('message', { url, connectionId, direction, data: decodeBinary(data) });
+            } else if (ArrayBuffer.isView(data)) {
+                emit('message', { url, connectionId, direction, data: decodeBinary(data.buffer) });
+            } else if (typeof Blob !== 'undefined' && data instanceof Blob) {
+                data.text().then((text) => {
+                    emit('message', { url, connectionId, direction, data: text });
+                }).catch(() => {
+                    emit('message', { url, connectionId, direction, data: `[Blob ${data.size} bytes]` });
+                });
+            } else {
+                emit('message', { url, connectionId, direction, data: toSafeText(data) });
+            }
+        };
 
-            emit('open_attempt', { url: String(url), connectionId: cid, protocols: protocols || null });
+        function wrapWebSocketConstructor(BaseWebSocket) {
+            if (typeof BaseWebSocket !== 'function') return BaseWebSocket;
 
-            ws.addEventListener('open', () => emit('open', { url: ws.url || String(url), connectionId: cid, protocol: ws.protocol || '', extensions: ws.extensions || '' }));
-            ws.addEventListener('message', (event) => emit('message', { url: ws.url || String(url), connectionId: cid, direction: 'incoming', data: toSafeText(event.data) }));
-            ws.addEventListener('close', (event) => emit('close', { url: ws.url || String(url), connectionId: cid, code: event.code, reason: event.reason, wasClean: event.wasClean }));
-            ws.addEventListener('error', () => emit('error', { url: ws.url || String(url), connectionId: cid }));
+            function Wrapped(url, protocols) {
+                const ws = protocols !== undefined
+                    ? new BaseWebSocket(url, protocols)
+                    : new BaseWebSocket(url);
 
-            const nativeSend = ws.send;
-            ws.send = function send(data) {
-                emit('message', { url: ws.url || String(url), connectionId: cid, direction: 'outgoing', data: toSafeText(data) });
-                return nativeSend.call(ws, data);
+                const cid = ++connectionIdCounter;
+                ws.__connectionId = cid;
+                ws.__url = ws.url || String(url);
+
+                // Ensure constructor property points to Wrapped
+                Object.defineProperty(ws, 'constructor', {
+                    value: Wrapped,
+                    configurable: true,
+                    writable: true
+                });
+
+                emit('open_attempt', { url: ws.__url, connectionId: cid, protocols: protocols || null });
+
+                ws.addEventListener('open', () => emit('open', { url: ws.__url, connectionId: cid, protocol: ws.protocol || '', extensions: ws.extensions || '' }));
+                ws.addEventListener('message', (event) => processAndEmitMessage(ws.__url, ws.__connectionId, 'incoming', event.data));
+                ws.addEventListener('close', (event) => emit('close', { url: ws.__url, connectionId: cid, code: event.code, reason: event.reason, wasClean: event.wasClean }));
+                ws.addEventListener('error', () => emit('error', { url: ws.__url, connectionId: cid }));
+
+                return ws;
             }
 
-            return ws;
+            Wrapped.prototype = BaseWebSocket.prototype;
+            Object.setPrototypeOf(Wrapped, BaseWebSocket);
+
+            ['CONNECTING', 'OPEN', 'CLOSING', 'CLOSED'].forEach(prop => {
+                if (prop in BaseWebSocket) {
+                    Object.defineProperty(Wrapped, prop, { get: () => BaseWebSocket[prop] });
+                }
+            });
+
+            return Wrapped;
         }
 
-        WrappedWebSocket.prototype = NativeWebSocket.prototype;
-        Object.setPrototypeOf(WrappedWebSocket, NativeWebSocket);
-        Object.defineProperty(WrappedWebSocket, 'CONNECTING', { get: () => NativeWebSocket.CONNECTING });
-        Object.defineProperty(WrappedWebSocket, 'OPEN', { get: () => NativeWebSocket.OPEN });
-        Object.defineProperty(WrappedWebSocket, 'CLOSING', { get: () => NativeWebSocket.CLOSING });
-        Object.defineProperty(WrappedWebSocket, 'CLOSED', { get: () => NativeWebSocket.CLOSED });
+        let currentWebSocket = wrapWebSocketConstructor(NativeWebSocket);
+        registerStealthHook(currentWebSocket, 'function WebSocket() { [native code] }');
+        try {
+            Object.defineProperty(window, 'WebSocket', {
+                get() { return currentWebSocket; },
+                set(val) {
+                    if (val !== currentWebSocket) {
+                        currentWebSocket = wrapWebSocketConstructor(val);
+                        registerStealthHook(currentWebSocket, 'function WebSocket() { [native code] }');
+                    }
+                },
+                configurable: true
+            });
+        } catch (e) {
+            window.WebSocket = currentWebSocket;
+        }
 
-        window.WebSocket = WrappedWebSocket;
+        // Prototype-level send interceptor
+        const nativeSend = NativeWebSocket.prototype.send;
+        NativeWebSocket.prototype.send = function send(data) {
+            const result = nativeSend.apply(this, arguments);
+            try {
+                const cid = this.__connectionId || 0;
+                const url = this.__url || this.url || 'unknown';
+                processAndEmitMessage(url, cid, 'outgoing', data);
+            } catch (_) {}
+            return result;
+        };
+        registerStealthHook(NativeWebSocket.prototype.send, 'function send() { [native code] }');
+
         emit('hook_installed', { url: window.location.href });
+    }
+
+    // === WORKER INTERCEPTOR ===
+    const workerHookScript = `
+    (function() {
+        if (self.__DEVTOOLS_WS_HOOK_INSTALLED__) return;
+        self.__DEVTOOLS_WS_HOOK_INSTALLED__ = true;
+        
+        const NativeWebSocket = self.WebSocket;
+        let connectionIdCounter = 0;
+        
+        if (NativeWebSocket) {
+            const emit = (type, payload) => {
+                self.postMessage({
+                    source: 'DEVTOOLS_WS_HOOK_WORKER',
+                    data: {
+                        type,
+                        timestamp: new Date().toISOString(),
+                        ...payload
+                    }
+                });
+            };
+            
+            const toSafeText = (data) => {
+                try {
+                    if (typeof data === 'string') return data;
+                    if (data instanceof ArrayBuffer) return '[ArrayBuffer ' + data.byteLength + ' bytes]';
+                    if (ArrayBuffer.isView(data)) return '[TypedArray ' + (data.byteLength || data.length) + ' bytes]';
+                    if (typeof Blob !== 'undefined' && data instanceof Blob) {
+                        return '[Blob ' + data.size + ' bytes type=' + (data.type || 'unknown') + ']';
+                    }
+                    return String(data);
+                } catch (_) {
+                    return '[unserializable payload]';
+                }
+            };
+            
+            const decodeBinary = (buffer) => {
+                try {
+                    const decoder = new TextDecoder('utf-8', { fatal: true });
+                    return decoder.decode(buffer);
+                } catch (_) {
+                    try {
+                        const view = new Uint8Array(buffer);
+                        if (view.length > 200) return '[Binary ' + view.length + ' bytes]';
+                        return '[Binary] Hex: ' + Array.from(view.slice(0, 50)).map(b => b.toString(16).padStart(2, '0')).join(' ') + (view.length > 50 ? '...' : '');
+                    } catch (e) {
+                        return '[unserializable binary]';
+                    }
+                }
+            };
+            
+            const processAndEmitMessage = (url, connectionId, direction, data) => {
+                if (data instanceof ArrayBuffer) {
+                    emit('message', { url, connectionId, direction, data: decodeBinary(data) });
+                } else if (ArrayBuffer.isView(data)) {
+                    emit('message', { url, connectionId, direction, data: decodeBinary(data.buffer) });
+                } else if (typeof Blob !== 'undefined' && data instanceof Blob) {
+                    data.text().then((text) => {
+                        emit('message', { url, connectionId, direction, data: text });
+                    }).catch(() => {
+                        emit('message', { url, connectionId, direction, data: '[Blob ' + data.size + ' bytes]' });
+                    });
+                } else {
+                    emit('message', { url, connectionId, direction, data: toSafeText(data) });
+                }
+            };
+            
+            function wrapWebSocket(BaseWebSocket) {
+                if (typeof BaseWebSocket !== 'function') return BaseWebSocket;
+                
+                function Wrapped(url, protocols) {
+                    const ws = protocols !== undefined
+                        ? new BaseWebSocket(url, protocols)
+                        : new BaseWebSocket(url);
+                    
+                    const cid = ++connectionIdCounter;
+                    ws.__connectionId = cid;
+                    ws.__url = ws.url || String(url);
+                    
+                    Object.defineProperty(ws, 'constructor', {
+                        value: Wrapped,
+                        configurable: true,
+                        writable: true
+                    });
+                    
+                    emit('open_attempt', { url: ws.__url, connectionId: cid, protocols: protocols || null });
+                    
+                    ws.addEventListener('open', () => emit('open', { url: ws.__url, connectionId: cid, protocol: ws.protocol || '', extensions: ws.extensions || '' }));
+                    ws.addEventListener('message', (event) => processAndEmitMessage(ws.__url, ws.__connectionId, 'incoming', event.data));
+                    ws.addEventListener('close', (event) => emit('close', { url: ws.__url, connectionId: cid, code: event.code, reason: event.reason, wasClean: event.wasClean }));
+                    ws.addEventListener('error', () => emit('error', { url: ws.__url, connectionId: cid }));
+                    
+                    return ws;
+                }
+                
+                Wrapped.prototype = BaseWebSocket.prototype;
+                Object.setPrototypeOf(Wrapped, BaseWebSocket);
+                
+                ['CONNECTING', 'OPEN', 'CLOSING', 'CLOSED'].forEach(prop => {
+                    if (prop in BaseWebSocket) {
+                        Object.defineProperty(Wrapped, prop, { get: () => BaseWebSocket[prop] });
+                    }
+                });
+                
+                return Wrapped;
+            }
+            
+            let currentWS = wrapWebSocket(NativeWebSocket);
+            Object.defineProperty(self, 'WebSocket', {
+                get() { return currentWS; },
+                set(val) {
+                    if (val !== currentWS) {
+                        currentWS = wrapWebSocket(val);
+                    }
+                },
+                configurable: true
+            });
+            
+            const nativeSend = NativeWebSocket.prototype.send;
+            NativeWebSocket.prototype.send = function send(data) {
+                const result = nativeSend.apply(this, arguments);
+                try {
+                    const cid = this.__connectionId || 0;
+                    const url = this.__url || this.url || 'unknown';
+                    processAndEmitMessage(url, cid, 'outgoing', data);
+                } catch (_) {}
+                return result;
+            };
+        }
+    })();
+    \n`;
+
+    // Intercept Worker
+    if (typeof window.Worker !== 'undefined') {
+        const NativeWorker = window.Worker;
+        function WrappedWorker(scriptURL, options) {
+            let resolvedURL;
+            try {
+                resolvedURL = new URL(scriptURL, window.location.href).href;
+            } catch (e) {
+                resolvedURL = String(scriptURL);
+            }
+
+            const isSameOrigin = resolvedURL.startsWith(window.location.origin) || !/^[a-z]+:/i.test(resolvedURL);
+            const isModule = options && options.type === 'module';
+
+            if (!isSameOrigin || isModule || resolvedURL.startsWith('blob:')) {
+                return new NativeWorker(scriptURL, options);
+            }
+
+            const blobScript = `
+                // Interceptor hook
+                \${workerHookScript}
+                
+                // Override importScripts to resolve against the original script URL
+                const originalImportScripts = self.importScripts;
+                self.importScripts = function(...urls) {
+                    const resolved = urls.map(u => new URL(u, "\${resolvedURL}").href);
+                    return originalImportScripts.apply(self, resolved);
+                };
+                
+                // Load original worker script
+                self.importScripts("\${resolvedURL}");
+            `;
+
+            const blob = new Blob([blobScript], { type: 'application/javascript' });
+            const blobURL = URL.createObjectURL(blob);
+            const worker = new NativeWorker(blobURL, options);
+
+            const originalAddEventListener = worker.addEventListener;
+            worker.addEventListener = function(type, listener, useCapture) {
+                if (type === 'message') {
+                    const wrappedListener = function(event) {
+                        if (event.data && event.data.source === 'DEVTOOLS_WS_HOOK_WORKER') {
+                            window.postMessage(event.data, '*');
+                            return;
+                        }
+                        return listener.call(this, event);
+                    };
+                    listener.__wrapped = listener.__wrapped || [];
+                    listener.__wrapped.push({ original: listener, wrapped: wrappedListener });
+                    return originalAddEventListener.call(worker, type, wrappedListener, useCapture);
+                }
+                return originalAddEventListener.apply(worker, arguments);
+            };
+
+            const originalRemoveEventListener = worker.removeEventListener;
+            worker.removeEventListener = function(type, listener, useCapture) {
+                if (type === 'message' && listener.__wrapped) {
+                    const entry = listener.__wrapped.find(e => e.original === listener);
+                    if (entry) {
+                        return originalRemoveEventListener.call(worker, type, entry.wrapped, useCapture);
+                    }
+                }
+                return originalRemoveEventListener.apply(worker, arguments);
+            };
+
+            Object.defineProperty(worker, 'onmessage', {
+                get() { return worker.__onmessage; },
+                set(listener) {
+                    if (worker.__onmessage) {
+                        worker.removeEventListener('message', worker.__onmessage);
+                    }
+                    worker.__onmessage = listener;
+                    if (listener) {
+                        worker.addEventListener('message', listener);
+                    }
+                },
+                configurable: true
+            });
+
+            // Immediately capture and swallow worker websocket hook logs
+            originalAddEventListener.call(worker, 'message', function(event) {
+                if (event.data && event.data.source === 'DEVTOOLS_WS_HOOK_WORKER') {
+                    window.postMessage(event.data, '*');
+                    event.stopImmediatePropagation();
+                }
+            });
+
+            return worker;
+        }
+
+        WrappedWorker.prototype = NativeWorker.prototype;
+        Object.setPrototypeOf(WrappedWorker, NativeWorker);
+        window.Worker = WrappedWorker;
+        registerStealthHook(WrappedWorker, 'function Worker() { [native code] }');
+    }
+
+    // Intercept SharedWorker
+    if (typeof window.SharedWorker !== 'undefined') {
+        const NativeSharedWorker = window.SharedWorker;
+        function WrappedSharedWorker(scriptURL, options) {
+            let resolvedURL;
+            try {
+                resolvedURL = new URL(scriptURL, window.location.href).href;
+            } catch (e) {
+                resolvedURL = String(scriptURL);
+            }
+
+            const isSameOrigin = resolvedURL.startsWith(window.location.origin) || !/^[a-z]+:/i.test(resolvedURL);
+            const isModule = options && options.type === 'module';
+
+            if (!isSameOrigin || isModule || resolvedURL.startsWith('blob:')) {
+                return new NativeSharedWorker(scriptURL, options);
+            }
+
+            const blobScript = `
+                // Interceptor hook
+                \${workerHookScript}
+                
+                // Override importScripts to resolve against the original script URL
+                const originalImportScripts = self.importScripts;
+                self.importScripts = function(...urls) {
+                    const resolved = urls.map(u => new URL(u, "\${resolvedURL}").href);
+                    return originalImportScripts.apply(self, resolved);
+                };
+                
+                // Load original worker script
+                self.importScripts("\${resolvedURL}");
+            `;
+
+            const blob = new Blob([blobScript], { type: 'application/javascript' });
+            const blobURL = URL.createObjectURL(blob);
+            const sw = new NativeSharedWorker(blobURL, options);
+
+            const port = sw.port;
+            const originalAddEventListener = port.addEventListener;
+            port.addEventListener = function(type, listener, useCapture) {
+                if (type === 'message') {
+                    const wrappedListener = function(event) {
+                        if (event.data && event.data.source === 'DEVTOOLS_WS_HOOK_WORKER') {
+                            window.postMessage(event.data, '*');
+                            return;
+                        }
+                        return listener.call(this, event);
+                    };
+                    listener.__wrapped = listener.__wrapped || [];
+                    listener.__wrapped.push({ original: listener, wrapped: wrappedListener });
+                    return originalAddEventListener.call(port, type, wrappedListener, useCapture);
+                }
+                return originalAddEventListener.apply(port, arguments);
+            };
+
+            const originalRemoveEventListener = port.removeEventListener;
+            port.removeEventListener = function(type, listener, useCapture) {
+                if (type === 'message' && listener.__wrapped) {
+                    const entry = listener.__wrapped.find(e => e.original === listener);
+                    if (entry) {
+                        return originalRemoveEventListener.call(port, type, entry.wrapped, useCapture);
+                    }
+                }
+                return originalRemoveEventListener.apply(port, arguments);
+            };
+
+            Object.defineProperty(port, 'onmessage', {
+                get() { return port.__onmessage; },
+                set(listener) {
+                    if (port.__onmessage) {
+                        port.removeEventListener('message', port.__onmessage);
+                    }
+                    port.__onmessage = listener;
+                    if (listener) {
+                        port.addEventListener('message', listener);
+                    }
+                },
+                configurable: true
+            });
+
+            // Immediately capture and swallow worker websocket hook logs
+            originalAddEventListener.call(port, 'message', function(event) {
+                if (event.data && event.data.source === 'DEVTOOLS_WS_HOOK_WORKER') {
+                    window.postMessage(event.data, '*');
+                    event.stopImmediatePropagation();
+                }
+            });
+
+            return sw;
+        }
+
+        WrappedSharedWorker.prototype = NativeSharedWorker.prototype;
+        Object.setPrototypeOf(WrappedSharedWorker, NativeSharedWorker);
+        window.SharedWorker = WrappedSharedWorker;
+        registerStealthHook(WrappedSharedWorker, 'function SharedWorker() { [native code] }');
     }
 
     // Listen for requests from the content script to extract Redux state

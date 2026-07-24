@@ -55,6 +55,7 @@ function safeSendMessage(message) {
 chrome.devtools.network.onRequestFinished.addListener(function(request) {
   safeSendMessage({
     type: 'networkRequest',
+    tabId: chrome.devtools.inspectedWindow.tabId,
     data: request
   });
 });

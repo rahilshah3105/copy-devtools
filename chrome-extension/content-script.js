@@ -9,7 +9,7 @@ window.addEventListener('message', (event) => {
         if (event.source !== window || !event.data) return;
         const payload = event.data;
         
-        if (payload.source === 'DEVTOOLS_WS_HOOK' && payload.data) {
+        if ((payload.source === 'DEVTOOLS_WS_HOOK' || payload.source === 'DEVTOOLS_WS_HOOK_WORKER') && payload.data) {
             try {
                 chrome.runtime.sendMessage({
                     type: 'websocketEvent',
