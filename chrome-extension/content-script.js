@@ -302,3 +302,242 @@ function injectReduxAccessor() {
 // CSP-friendly approach: Don't inject scripts, rely on user's manual exposure
 // Users should add: window.store = store; in their Redux setup
 // See REDUX_SETUP_GUIDE.md for instructions
+
+// === DEEP APPLICATION DATA ===
+// The original getApplicationData() reported IndexedDB *database names* and Cache
+// Storage *URLs*, which tells you a cache exists but not what is in it - and "what
+// is actually cached" is the question you have when debugging stale data or an
+// offline bug. Chrome's Application tab can show these but cannot export them.
+
+const MAX_IDB_RECORDS_PER_STORE = 500;
+const MAX_CACHE_ENTRIES = 200;
+const MAX_CACHED_BODY_CHARS = 20000;
+
+/** Read every object store in every database, with records, not just names. */
+async function getIndexedDbContents() {
+    if (!('indexedDB' in window)) {
+        return { available: false, reason: 'indexedDB is not available in this context.' };
+    }
+    if (typeof window.indexedDB.databases !== 'function') {
+        return { available: false, reason: 'indexedDB.databases() is unsupported in this browser, so databases cannot be enumerated.' };
+    }
+
+    const openDb = (name, version) => new Promise((resolve, reject) => {
+        let request;
+        try {
+            request = version ? window.indexedDB.open(name, version) : window.indexedDB.open(name);
+        } catch (e) {
+            reject(e);
+            return;
+        }
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error || new Error('open failed'));
+        request.onblocked = () => reject(new Error('open blocked by another connection'));
+        // A hung open must not wedge the whole export.
+        setTimeout(() => reject(new Error('open timed out after 5s')), 5000);
+    });
+
+    const readStore = (db, storeName) => new Promise((resolve) => {
+        try {
+            const tx = db.transaction(storeName, 'readonly');
+            const store = tx.objectStore(storeName);
+            const request = store.getAll(undefined, MAX_IDB_RECORDS_PER_STORE);
+            request.onsuccess = () => resolve({
+                name: storeName,
+                keyPath: store.keyPath,
+                autoIncrement: store.autoIncrement,
+                indexes: Array.from(store.indexNames || []),
+                recordCount: request.result ? request.result.length : 0,
+                truncated: request.result && request.result.length >= MAX_IDB_RECORDS_PER_STORE,
+                records: request.result || []
+            });
+            request.onerror = () => resolve({ name: storeName, error: String(request.error || 'read failed'), records: [] });
+            setTimeout(() => resolve({ name: storeName, error: 'read timed out', records: [] }), 5000);
+        } catch (e) {
+            resolve({ name: storeName, error: e.message, records: [] });
+        }
+    });
+
+    const out = { available: true, databases: [] };
+
+    try {
+        const dbs = await window.indexedDB.databases();
+        for (const info of dbs) {
+            if (!info || !info.name) continue;
+            const record = { name: info.name, version: info.version || null, objectStores: [] };
+            try {
+                const db = await openDb(info.name, info.version);
+                const storeNames = Array.from(db.objectStoreNames || []);
+                for (const storeName of storeNames) {
+                    record.objectStores.push(await readStore(db, storeName));
+                }
+                db.close();
+            } catch (e) {
+                record.error = e.message;
+            }
+            out.databases.push(record);
+        }
+    } catch (e) {
+        return { available: false, reason: e.message };
+    }
+
+    return out;
+}
+
+/** Cache Storage with response bodies, not just the request URLs. */
+async function getCacheContents() {
+    if (!('caches' in window)) {
+        return { available: false, reason: 'Cache Storage is unavailable (requires a secure context).' };
+    }
+
+    const out = { available: true, caches: [] };
+
+    try {
+        const names = await window.caches.keys();
+        for (const name of names) {
+            const cache = await window.caches.open(name);
+            const requests = await cache.keys();
+            const record = {
+                name,
+                entryCount: requests.length,
+                truncated: requests.length > MAX_CACHE_ENTRIES,
+                entries: []
+            };
+
+            for (const request of requests.slice(0, MAX_CACHE_ENTRIES)) {
+                const entry = { url: request.url, method: request.method };
+                try {
+                    const response = await cache.match(request);
+                    if (response) {
+                        entry.status = response.status;
+                        entry.statusText = response.statusText;
+                        entry.headers = Object.fromEntries(response.headers.entries());
+                        const contentType = response.headers.get('content-type') || '';
+                        // Only text-ish bodies are useful in an export; binary would
+                        // bloat it for no diagnostic value.
+                        if (/json|text|javascript|xml|html|csv/i.test(contentType)) {
+                            const text = await response.clone().text();
+                            entry.body = text.length > MAX_CACHED_BODY_CHARS
+                                ? text.slice(0, MAX_CACHED_BODY_CHARS) + '…[truncated]'
+                                : text;
+                        } else {
+                            entry.bodyOmitted = `binary or unknown content-type (${contentType || 'none'})`;
+                        }
+                    }
+                } catch (e) {
+                    entry.error = e.message;
+                }
+                record.entries.push(entry);
+            }
+
+            out.caches.push(record);
+        }
+    } catch (e) {
+        return { available: false, reason: e.message };
+    }
+
+    return out;
+}
+
+/** Service worker registrations and their current lifecycle state. */
+async function getServiceWorkerState() {
+    if (!('serviceWorker' in navigator)) {
+        return { available: false, reason: 'Service workers are unavailable in this context.' };
+    }
+    try {
+        const registrations = await navigator.serviceWorker.getRegistrations();
+        return {
+            available: true,
+            controlled: !!navigator.serviceWorker.controller,
+            controllerScriptUrl: navigator.serviceWorker.controller ? navigator.serviceWorker.controller.scriptURL : null,
+            registrations: registrations.map((reg) => ({
+                scope: reg.scope,
+                updateViaCache: reg.updateViaCache,
+                installing: reg.installing ? { scriptURL: reg.installing.scriptURL, state: reg.installing.state } : null,
+                waiting: reg.waiting ? { scriptURL: reg.waiting.scriptURL, state: reg.waiting.state } : null,
+                active: reg.active ? { scriptURL: reg.active.scriptURL, state: reg.active.state } : null
+            }))
+        };
+    } catch (e) {
+        return { available: false, reason: e.message };
+    }
+}
+
+/** Storage pressure - answers "is the quota why writes are failing?" */
+async function getStorageEstimate() {
+    if (!navigator.storage || typeof navigator.storage.estimate !== 'function') {
+        return { available: false, reason: 'StorageManager.estimate() is unsupported.' };
+    }
+    try {
+        const estimate = await navigator.storage.estimate();
+        const persisted = navigator.storage.persisted ? await navigator.storage.persisted() : null;
+        return {
+            available: true,
+            usageBytes: estimate.usage || 0,
+            quotaBytes: estimate.quota || 0,
+            usagePercent: estimate.quota ? Number(((estimate.usage / estimate.quota) * 100).toFixed(2)) : null,
+            breakdown: estimate.usageDetails || null,
+            persisted
+        };
+    } catch (e) {
+        return { available: false, reason: e.message };
+    }
+}
+
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+    if (message.action === 'getDeepApplicationData') {
+        Promise.all([
+            getIndexedDbContents(),
+            getCacheContents(),
+            getServiceWorkerState(),
+            getStorageEstimate()
+        ]).then(([indexedDB, caches, serviceWorker, storage]) => {
+            sendResponse({
+                success: true,
+                data: {
+                    url: window.location.href,
+                    timestamp: new Date().toISOString(),
+                    indexedDB,
+                    caches,
+                    serviceWorker,
+                    storage
+                }
+            });
+        }).catch((error) => sendResponse({ success: false, error: error.message }));
+        return true;
+    }
+
+    if (message.action === 'getReduxActions') {
+        const requestId = Date.now().toString() + Math.random().toString();
+        let settled = false;
+
+        const timeout = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            window.removeEventListener('message', listener);
+            sendResponse({
+                success: true,
+                data: {
+                    available: false,
+                    count: 0,
+                    actions: [],
+                    note: 'The page hook did not respond. Reload the page with the extension installed so dispatch can be wrapped before the first action.'
+                }
+            });
+        }, 2000);
+
+        const listener = (event) => {
+            if (event.source !== window || !event.data) return;
+            if (event.data.source !== 'DEVTOOLS_REDUX_ACTIONS_RESPONSE' || event.data.requestId !== requestId) return;
+            if (settled) return;
+            settled = true;
+            clearTimeout(timeout);
+            window.removeEventListener('message', listener);
+            sendResponse({ success: true, data: event.data.data });
+        };
+
+        window.addEventListener('message', listener);
+        window.postMessage({ action: 'DEVTOOLS_GET_REDUX_ACTIONS', requestId }, '*');
+        return true;
+    }
+});

@@ -1678,3 +1678,32 @@ if (chrome.devtools && chrome.devtools.network && chrome.devtools.network.onNavi
     } catch (error) {
         console.error('Initialization error:', error);
     }
+
+    /**
+     * Explicit bridge for panel-extras.js.
+     *
+     * The capture buffers and helpers above live in this file's lexical scope.
+     * Rather than depend on cross-<script> lexical sharing (which breaks the
+     * moment this file is wrapped in an IIFE), everything the extras panel needs
+     * is published here by name. Getters are used so the extras always read the
+     * live arrays rather than a snapshot taken at load time.
+     */
+    window.__DEVTOOLS_PANEL__ = {
+        get networkRequests() { return networkRequests; },
+        get webSocketMessages() { return webSocketMessages; },
+        get consoleLogs() { return consoleLogs; },
+        get tabId() { return tabId; },
+        get inspectedPageUrl() { return inspectedPageUrl; },
+        get inspectedPageOrigin() { return inspectedPageOrigin; },
+        get captureFilters() { return captureFilters; },
+        getFilteredNetworkRequests,
+        getFilteredWebSocketMessages,
+        getFilteredConsoleLogs,
+        buildExportSnapshot,
+        triggerDownload,
+        showStatus,
+        copyToClipboard,
+        updateStats
+    };
+
+    window.dispatchEvent(new CustomEvent('devtools-panel-ready'));

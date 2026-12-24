@@ -1,0 +1,21 @@
+# Normalize line endings: store LF in the repo, check out LF everywhere.
+# Prevents phantom whole-file diffs when editors rewrite CRLF.
+* text=auto eol=lf
+
+# Binary assets must never be line-ending converted.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.webp binary
+*.woff binary
+*.woff2 binary
+*.ttf binary
+*.otf binary
+*.pdf binary
+*.zip binary
+*.mp4 binary
+*.webm binary
+*.wasm binary
+*.phar binary

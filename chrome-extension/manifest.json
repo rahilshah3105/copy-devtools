@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "DevTools Data Exporter Pro",
-  "version": "2.0.0",
-  "description": "Export all developer data: Network, WebSocket, Redux, localStorage, Console logs, and more with one click",
+  "version": "3.0.0",
+  "description": "Export everything DevTools will not: all network requests as cURL/fetch/Postman/OpenAPI, WebSocket + SSE frames, IndexedDB records, cached bodies, Redux action history and console logs - with secrets redacted.",
   "permissions": [
     "clipboardWrite",
     "storage",
@@ -19,14 +19,22 @@
   "devtools_page": "devtools.html",
   "content_scripts": [
     {
-      "matches": ["<all_urls>"],
-      "js": ["content-script.js"],
+      "matches": [
+        "<all_urls>"
+      ],
+      "js": [
+        "content-script.js"
+      ],
       "run_at": "document_start",
       "all_frames": true
     },
     {
-      "matches": ["<all_urls>"],
-      "js": ["page-hook.js"],
+      "matches": [
+        "<all_urls>"
+      ],
+      "js": [
+        "page-hook.js"
+      ],
       "run_at": "document_start",
       "world": "MAIN",
       "all_frames": true

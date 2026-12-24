@@ -335,6 +335,83 @@
       <button id="exportHar">⬇️ Export HAR</button>
     </div>
     
+
+    <section class="xp-section">
+      <h2>Replay these requests somewhere else</h2>
+      <p class="xp-muted">
+        DevTools can &ldquo;Copy as cURL&rdquo; for one request at a time, via a right-click. This converts the
+        whole filtered capture at once &mdash; so the 40 calls behind a bug repro become a script, a Postman
+        collection, or a test file.
+      </p>
+
+      <div id="redactionBanner" class="xp-banner xp-banner--safe"></div>
+
+      <div class="xp-row">
+        <select id="codeFormat" class="xp-select" aria-label="Output format"></select>
+        <button id="copyCode" type="button">Copy as code</button>
+        <button id="downloadCode" type="button">Download</button>
+        <button id="previewCode" type="button">Preview</button>
+      </div>
+      <div class="xp-row">
+        <label class="xp-check"><input type="checkbox" id="apiOnly" checked> API calls only (skip CSS, JS, images, fonts)</label>
+        <label class="xp-check"><input type="checkbox" id="allHeaders"> Include browser-generated headers</label>
+      </div>
+    </section>
+
+    <section class="xp-section">
+      <h2>Redaction</h2>
+      <p class="xp-muted">
+        On by default. An export is something you paste into a ticket, a chat or an AI assistant &mdash; all
+        places a live session cookie must not reach. Values are replaced with a placeholder that keeps the
+        last 4 characters, so a capture stays debuggable without being replayable.
+      </p>
+      <div class="xp-row">
+        <label class="xp-check"><input type="checkbox" id="redactEnabled" checked> <strong>Redact secrets</strong></label>
+        <label class="xp-check"><input type="checkbox" id="redactHeaders" checked> Auth headers &amp; cookies</label>
+        <label class="xp-check"><input type="checkbox" id="redactQuery" checked> Secret query params</label>
+        <label class="xp-check"><input type="checkbox" id="redactBodies" checked> Password/token fields in bodies</label>
+        <label class="xp-check"><input type="checkbox" id="redactPatterns" checked> JWTs, API keys, card numbers</label>
+        <label class="xp-check"><input type="checkbox" id="redactEmails"> Email addresses</label>
+      </div>
+    </section>
+
+    <section class="xp-section">
+      <h2>Share &amp; analyse</h2>
+      <p class="xp-muted">
+        A Markdown report for humans, or a compact brief for an AI assistant that leads with the failures
+        instead of spending the context window on 200 successful asset requests.
+      </p>
+      <div class="xp-row">
+        <button id="copyMarkdown" type="button">Copy Markdown report</button>
+        <button id="downloadMarkdown" type="button">Download .md</button>
+        <button id="copyAiBrief" type="button">Copy AI brief</button>
+        <button id="showStats" type="button">Analyse capture</button>
+      </div>
+      <div class="xp-row">
+        <button id="saveBaseline" type="button">Save baseline</button>
+        <button id="diffAgainstBaseline" type="button" disabled>Diff vs baseline</button>
+        <span class="xp-muted">For &ldquo;it worked before the deploy&rdquo; &mdash; capture, save, reproduce, diff.</span>
+      </div>
+      <div id="capturePanelStats" class="xp-muted" hidden></div>
+    </section>
+
+    <section class="xp-section">
+      <h2>Deep page state</h2>
+      <p class="xp-muted">
+        Chrome&rsquo;s Application tab can show IndexedDB records and cached response bodies but cannot export
+        them. Redux DevTools records every action and offers no export API at all.
+      </p>
+      <div class="xp-row">
+        <button id="copyDeepAppData" type="button">Copy IndexedDB + Cache + SW state</button>
+        <button id="copyReduxActions" type="button">Copy Redux action history</button>
+      </div>
+    </section>
+
+    <pre id="codePreview" class="xp-preview" hidden></pre>
+    <div class="xp-row" style="margin-top:8px">
+      <button id="closePreview" type="button">Close preview</button>
+    </div>
+
     <div id="status" class="status"></div>
     
     <div class="stats">
@@ -379,6 +456,10 @@
     </div> -->
   </div>
   
+  <script src="lib/redact.js"></script>
+  <script src="lib/codegen.js"></script>
+  <script src="lib/report.js"></script>
   <script src="panel.js"></script>
+  <script src="panel-extras.js"></script>
 </body>
 </html>

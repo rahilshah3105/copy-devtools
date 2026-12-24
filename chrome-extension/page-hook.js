@@ -943,3 +943,179 @@ if (!window.__DEVTOOLS_WS_HOOK_INSTALLED__) {
         }
     });
 }
+
+// === SERVER-SENT EVENTS (EventSource) INTERCEPTOR ===
+// Chrome DevTools shows an SSE stream as a single pending request and gives you
+// no way to read, let alone export, the individual events. For anything built on
+// SSE - LLM token streams, live dashboards, progress feeds - that makes the
+// Network tab useless. Wrapping EventSource is the only way to see the frames.
+// Events ride the existing WS channel so the content-script bridge needs no change.
+if (!window.__DEVTOOLS_SSE_HOOK_INSTALLED__ && typeof window.EventSource !== 'undefined') {
+    window.__DEVTOOLS_SSE_HOOK_INSTALLED__ = true;
+
+    const NativeEventSource = window.EventSource;
+    const MAX_SSE_PAYLOAD = 10000;
+
+    const emitSse = (detail) => {
+        try {
+            window.postMessage({
+                source: 'DEVTOOLS_WS_HOOK',
+                data: Object.assign({ transport: 'sse', timestamp: new Date().toISOString() }, detail)
+            }, '*');
+        } catch (_) {}
+    };
+
+    const truncate = (value) => {
+        const text = typeof value === 'string' ? value : String(value == null ? '' : value);
+        return text.length > MAX_SSE_PAYLOAD ? text.slice(0, MAX_SSE_PAYLOAD) + '…[truncated]' : text;
+    };
+
+    function WrappedEventSource(url, config) {
+        const source = config !== undefined
+            ? new NativeEventSource(url, config)
+            : new NativeEventSource(url);
+
+        const resolvedUrl = String(url);
+        emitSse({ url: resolvedUrl, eventType: 'open-request', direction: 'meta', withCredentials: !!(config && config.withCredentials) });
+
+        source.addEventListener('open', () => {
+            emitSse({ url: resolvedUrl, eventType: 'open', direction: 'meta' });
+        });
+
+        source.addEventListener('error', () => {
+            emitSse({ url: resolvedUrl, eventType: 'error', direction: 'meta', readyState: source.readyState });
+        });
+
+        // The default `message` event, plus any named event the app subscribes to.
+        source.addEventListener('message', (event) => {
+            emitSse({
+                url: resolvedUrl,
+                eventType: 'message',
+                direction: 'receive',
+                lastEventId: event.lastEventId || '',
+                payload: truncate(event.data)
+            });
+        });
+
+        // Named SSE events only fire on explicit listeners, so intercept
+        // addEventListener to mirror whatever the application registers.
+        const nativeAdd = source.addEventListener.bind(source);
+        source.addEventListener = function (type, listener, options) {
+            if (type !== 'message' && type !== 'open' && type !== 'error') {
+                nativeAdd(type, (event) => {
+                    emitSse({
+                        url: resolvedUrl,
+                        eventType: type,
+                        direction: 'receive',
+                        lastEventId: event.lastEventId || '',
+                        payload: truncate(event.data)
+                    });
+                }, options);
+            }
+            return nativeAdd(type, listener, options);
+        };
+
+        const nativeClose = source.close.bind(source);
+        source.close = function () {
+            emitSse({ url: resolvedUrl, eventType: 'close', direction: 'meta' });
+            return nativeClose();
+        };
+
+        return source;
+    }
+
+    WrappedEventSource.prototype = NativeEventSource.prototype;
+    Object.setPrototypeOf(WrappedEventSource, NativeEventSource);
+    ['CONNECTING', 'OPEN', 'CLOSED'].forEach((prop) => {
+        try {
+            Object.defineProperty(WrappedEventSource, prop, { get: () => NativeEventSource[prop] });
+        } catch (_) {}
+    });
+
+    try {
+        window.EventSource = WrappedEventSource;
+        registerStealthHook(WrappedEventSource, 'function EventSource() { [native code] }');
+    } catch (_) {}
+}
+
+// === REDUX ACTION HISTORY ===
+// Redux DevTools records actions but exposes no export API, which is the single
+// most-requested thing it cannot do. Subscribing to the store only reports that
+// *something* changed, not what - so the dispatch function is wrapped instead,
+// which is the only way to recover the action type and payload.
+if (!window.__DEVTOOLS_REDUX_ACTIONS_INSTALLED__) {
+    window.__DEVTOOLS_REDUX_ACTIONS_INSTALLED__ = true;
+
+    const MAX_ACTIONS = 2000;
+    const history = [];
+    window.__DEVTOOLS_REDUX_ACTION_LOG__ = history;
+
+    const safeClone = (value, depth) => {
+        const level = depth || 0;
+        if (level > 6) return '[depth limit]';
+        if (value === null || typeof value !== 'object') return value;
+        if (Array.isArray(value)) return value.slice(0, 100).map((item) => safeClone(item, level + 1));
+        const out = {};
+        Object.keys(value).slice(0, 80).forEach((key) => {
+            try {
+                out[key] = safeClone(value[key], level + 1);
+            } catch (_) {
+                out[key] = '[unserialisable]';
+            }
+        });
+        return out;
+    };
+
+    const record = (action) => {
+        try {
+            history.push({
+                seq: history.length + 1,
+                timestamp: new Date().toISOString(),
+                type: action && action.type ? String(action.type) : '(no type)',
+                payload: safeClone(action)
+            });
+            if (history.length > MAX_ACTIONS) history.splice(0, history.length - MAX_ACTIONS);
+        } catch (_) {}
+    };
+
+    const instrument = (store) => {
+        if (!store || typeof store.dispatch !== 'function' || store.__DEVTOOLS_DISPATCH_WRAPPED__) return false;
+        const nativeDispatch = store.dispatch.bind(store);
+        store.dispatch = function (action) {
+            record(action);
+            return nativeDispatch(action);
+        };
+        store.__DEVTOOLS_DISPATCH_WRAPPED__ = true;
+        return true;
+    };
+
+    // The store may be assigned after this script runs, so watch for it rather
+    // than giving up on the first miss.
+    const STORE_NAMES = ['store', '__store__', '_store', 'reduxStore', 'Store'];
+    let attempts = 0;
+    const poll = setInterval(() => {
+        attempts += 1;
+        let found = false;
+        STORE_NAMES.forEach((name) => {
+            if (instrument(window[name])) found = true;
+        });
+        if (found || attempts > 40) clearInterval(poll);
+    }, 250);
+
+    window.addEventListener('message', (event) => {
+        if (event.source !== window || !event.data) return;
+        if (event.data.action !== 'DEVTOOLS_GET_REDUX_ACTIONS') return;
+        window.postMessage({
+            source: 'DEVTOOLS_REDUX_ACTIONS_RESPONSE',
+            requestId: event.data.requestId,
+            data: {
+                available: history.length > 0,
+                count: history.length,
+                actions: history.slice(-500),
+                note: history.length === 0
+                    ? 'No actions recorded. Expose your store as window.store before the first dispatch, or reload with the extension already installed.'
+                    : null
+            }
+        }, '*');
+    });
+}
